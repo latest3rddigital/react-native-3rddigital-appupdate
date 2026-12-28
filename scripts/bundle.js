@@ -155,7 +155,7 @@ function findFirstExistingPath(possiblePaths) {
 }
 
 function findFirstXcodeProj(dir) {
-  const files = fs.readdirSync(dir);
+  const files = fs.readdirSync(dir).filter((file) => file !== 'Pods');
 
   for (const file of files) {
     const fullPath = path.join(dir, file);
@@ -172,7 +172,7 @@ function findFirstXcodeProj(dir) {
 }
 
 function findFirstXcworkspace(dir) {
-  const files = fs.readdirSync(dir);
+  const files = fs.readdirSync(dir).filter((file) => file !== 'Pods');
 
   for (const file of files) {
     const fullPath = path.join(dir, file);
@@ -559,9 +559,41 @@ function isResolvedBuildSetting(value) {
   return !/[()$]/.test(value);
 }
 
+// Names of the schemes saved in the app's own project/workspace. CocoaPods
+// schemes are saved in Pods.xcodeproj, so they are not included.
+function getSavedIosSchemeNames({ xcodeProjPath, xcworkspacePath }) {
+  const names = new Set();
+
+  for (const containerPath of [xcodeProjPath, xcworkspacePath]) {
+    if (!containerPath) continue;
+
+    const schemeDirs = [path.join(containerPath, 'xcshareddata', 'xcschemes')];
+    const userDataDir = path.join(containerPath, 'xcuserdata');
+    if (fs.existsSync(userDataDir)) {
+      for (const userDir of fs.readdirSync(userDataDir)) {
+        schemeDirs.push(path.join(userDataDir, userDir, 'xcschemes'));
+      }
+    }
+
+    for (const schemeDir of schemeDirs) {
+      if (!fs.existsSync(schemeDir)) continue;
+      for (const file of fs.readdirSync(schemeDir)) {
+        if (file.endsWith('.xcscheme')) {
+          names.add(path.basename(file, '.xcscheme'));
+        }
+      }
+    }
+  }
+
+  return names;
+}
+
 function getIosSchemeMetadataFromXcodebuild(projectFiles) {
   const projectRoot = getProjectRoot();
   const buildContainerArgs = getIosBuildContainerArgs(projectFiles);
+
+  console.log('🔍 Reading iOS targets...');
+
   const listOutput = runAndCapture(
     `xcodebuild -list -json ${buildContainerArgs}`,
     projectRoot
@@ -583,20 +615,27 @@ function getIosSchemeMetadataFromXcodebuild(projectFiles) {
     const uniqueSchemes = [...new Set(schemes)].filter(Boolean);
     if (!uniqueSchemes.length) return null;
 
-    const entries = uniqueSchemes
+    // A workspace also lists every CocoaPods scheme, and each one costs a slow
+    // xcodebuild call, so only keep the app's own schemes when we know them.
+    const savedSchemeNames = getSavedIosSchemeNames(projectFiles);
+    const appSchemes = uniqueSchemes.filter((name) =>
+      savedSchemeNames.has(name)
+    );
+    const schemesToRead = appSchemes.length ? appSchemes : uniqueSchemes;
+
+    const entries = schemesToRead
       .map((schemeName) => {
         const buildConfigurations = ['Release', 'Profile', 'Debug'];
-        const buildSettingsOutput = buildConfigurations
-          .map((configuration) => ({
-            configuration,
-            output: runAndCapture(
-              `xcodebuild -showBuildSettings ${buildContainerArgs} -scheme ${quoteShellArg(
-                schemeName
-              )} -configuration ${quoteShellArg(configuration)}`,
-              projectRoot
-            ),
-          }))
-          .find((item) => item.output)?.output;
+        let buildSettingsOutput = null;
+        for (const configuration of buildConfigurations) {
+          buildSettingsOutput = runAndCapture(
+            `xcodebuild -showBuildSettings ${buildContainerArgs} -scheme ${quoteShellArg(
+              schemeName
+            )} -configuration ${quoteShellArg(configuration)}`,
+            projectRoot
+          );
+          if (buildSettingsOutput) break;
+        }
 
         if (!buildSettingsOutput) return null;
 
