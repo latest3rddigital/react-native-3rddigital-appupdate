@@ -120,6 +120,44 @@ Options:
 | `onUpdateInstalled`   | `(state: OTAUpdateSuccessState) => void` | ❌       | Called after the OTA bundle is installed, useful when `restartAfterInstall` is `false` and you want to trigger reload manually |
 | `loaderOptions`       | object                                   | ❌       | Customize loader UI (see below)                                                                                                |
 | `dialogOptions`       | object                                   | ❌       | Customize alert dialog UI (see below)                                                                                          |
+| `retryOptions`        | object                                   | ❌       | How often a failing update is tried again (see below)                                                                          |
+| `timeoutOptions`      | object                                   | ❌       | Time limits for API requests and downloads (see below)                                                                         |
+
+Retry options (`retryOptions`), all optional:
+
+| Key                   | Type     | Default                       | Description                                                                                                                            |
+| --------------------- | -------- | ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `retryDelays`         | number[] | `[900000, 3600000, 21600000]` | Milliseconds to wait after the 1st, 2nd, 3rd... failed download (15 min, 1 h, 6 h). The last value repeats. `[]` retries on every open |
+| `maxDownloadAttempts` | number   | no limit                      | Failed downloads (at least 1) after which the bundle is skipped until a new bundle or native build is released                         |
+| `maxInstallAttempts`  | number   | `2`                           | Times (at least 1) the same bundle may be installed if it does not stay active, for example because it crashes on launch               |
+| `reinstallDelay`      | number   | `3600000`                     | Milliseconds to wait before installing such a bundle again (1 h)                                                                       |
+
+Timeout options (`timeoutOptions`), all optional:
+
+| Key             | Type   | Default | Description                                                                                   |
+| --------------- | ------ | ------- | --------------------------------------------------------------------------------------------- |
+| `request`       | number | `15000` | Milliseconds allowed for each API request. `0` disables it                                    |
+| `downloadStall` | number | `60000` | Milliseconds a download may go without receiving data before it is cancelled. `0` disables it |
+
+```tsx
+await checkOTAUpdate({
+  // ...required options
+  retryOptions: {
+    retryDelays: [5 * 60 * 1000, 30 * 60 * 1000],
+    maxDownloadAttempts: 5,
+  },
+  timeoutOptions: { request: 10000, downloadStall: 30000 },
+});
+```
+
+Failure handling:
+
+- If a download or install fails, the loader closes and the user continues on the current bundle. Further `checkOTAUpdate` calls are ignored until the app is closed and opened again (or its JS is reloaded).
+- Failed downloads are remembered after the app is killed. The same bundle is tried again on the first app open after the delay in `retryDelays`. Killing the app during a download counts as a failure. A new bundle or native build is tried right away.
+- Only one update runs at a time, so calling `checkOTAUpdate` repeatedly (for example on every `AppState` change) does not start parallel downloads.
+- If a bundle installs but is not active after the reload (for example because it crashes on launch and is rolled back), the app continues on the current bundle. The same bundle is installed again after `reinstallDelay`, up to `maxInstallAttempts` times in total.
+- A download starts only after the attempt has been recorded on disk, and the app reloads only after the install has been recorded. If recording fails (for example because storage is full), the app continues on the current bundle.
+- The loader closes, and `onUpdateInstalled` is called, without waiting for the success or failure report to reach the server.
 
 🔹 OTAProvider
 
