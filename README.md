@@ -150,12 +150,13 @@ if (result.status === 'failed') {
 
 Retry options (`retryOptions`), all optional:
 
-| Key                   | Type     | Default                       | Description                                                                                                                                |
-| --------------------- | -------- | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `retryDelays`         | number[] | `[900000, 3600000, 21600000]` | Milliseconds to wait after the 1st, 2nd, 3rd... failed download (15 min, 1 h, 6 h). The last value repeats. `[]` retries once per app open |
-| `maxDownloadAttempts` | number   | no limit                      | Failed downloads (at least 1) after which the bundle is skipped until a new bundle or native build is released                             |
-| `maxInstallAttempts`  | number   | `2`                           | Times (at least 1) the same bundle may be installed if it does not stay active, for example because it crashes on launch                   |
-| `reinstallDelay`      | number   | `3600000`                     | Milliseconds to wait before installing such a bundle again (1 h)                                                                           |
+| Key                   | Type     | Default                       | Description                                                                                                                                                                               |
+| --------------------- | -------- | ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `retryInSameSession`  | boolean  | `false`                       | After a failure, updates are skipped until the next app open. With `true`, `checkOTAUpdate` tries again in the same session once the wait is over, and installs a newer bundle right away |
+| `retryDelays`         | number[] | `[900000, 3600000, 21600000]` | Milliseconds to wait after the 1st, 2nd, 3rd... failed download (15 min, 1 h, 6 h). The last value repeats. `[]` retries once per app open                                                |
+| `maxDownloadAttempts` | number   | no limit                      | Failed downloads (at least 1) after which the bundle is skipped until a new bundle or native build is released                                                                            |
+| `maxInstallAttempts`  | number   | `2`                           | Times (at least 1) the same bundle may be installed if it does not stay active, for example because it crashes on launch                                                                  |
+| `reinstallDelay`      | number   | `3600000`                     | Milliseconds to wait before installing such a bundle again (1 h)                                                                                                                          |
 
 Timeout options (`timeoutOptions`), all optional:
 
@@ -168,6 +169,7 @@ Timeout options (`timeoutOptions`), all optional:
 await checkOTAUpdate({
   // ...required options
   retryOptions: {
+    retryInSameSession: true,
     retryDelays: [5 * 60 * 1000, 30 * 60 * 1000],
     maxDownloadAttempts: 5,
   },
@@ -178,7 +180,7 @@ await checkOTAUpdate({
 Failure handling:
 
 - If a download or install fails, the loader closes and the user continues on the current bundle.
-- Failed downloads are remembered after the app is killed. The same bundle is tried again by the first `checkOTAUpdate` call after the delay in `retryDelays`, in the same session or after an app restart. To retry when the user returns to the app, call `checkOTAUpdate` when `AppState` becomes `active`. Killing the app during a download counts as a failure. A new bundle or native build is tried right away.
+- Failed downloads are remembered after the app is killed. The same bundle is tried again on the first app open after the delay in `retryDelays`. To also retry while the app stays open, set `retryInSameSession` and call `checkOTAUpdate` when `AppState` becomes `active`. Killing the app during a download counts as a failure. A new bundle or native build is tried right away, on the next app open or with `retryInSameSession` in the same session.
 - Only one update runs at a time, so calling `checkOTAUpdate` repeatedly (for example on every `AppState` change) does not start parallel downloads.
 - If a bundle installs but is not active after the reload (for example because it crashes on launch and is rolled back), the app continues on the current bundle. The same bundle is installed again after `reinstallDelay`, up to `maxInstallAttempts` times in total.
 - A download starts only after the attempt has been recorded on disk, and the app reloads only after the install has been recorded. If recording fails (for example because storage is full), the app continues on the current bundle.

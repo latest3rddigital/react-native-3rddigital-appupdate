@@ -157,6 +157,9 @@ it('treats a rejected download call as a failure', async () => {
   const check = openApp();
   await check();
   await check();
+  expect(JSON.parse(mockPost.mock.calls[0][1].error).message).toBe(
+    'native error'
+  );
   expect(mockHide).toHaveBeenCalledTimes(1);
   expect(mockDownload).toHaveBeenCalledTimes(1);
 });
@@ -290,13 +293,77 @@ it.each([
   expect(mockPost.mock.calls[0][2].timeout).toBe(ms);
 });
 
-describe('retrying in the same session', () => {
+it('waits for the next app open by default, also for a newer bundle', async () => {
+  mockDownload.mockImplementation(failDownload);
+  const check = openApp();
+  await check();
+  now += 1000 * HOUR;
+  serveBundle(2);
+  expect(await check()).toMatchObject({ reason: 'waitingToRetry' });
+  expect(mockDownload).toHaveBeenCalledTimes(1);
+
+  await openApp()();
+  expect(mockDownload).toHaveBeenCalledTimes(2);
+});
+
+describe('with retryInSameSession', () => {
+  const retryOptions = { retryInSameSession: true };
+
   beforeEach(() => {
     mockDownload.mockImplementation(failDownload);
   });
 
+  it('downloads once when an overlapping check fails first', async () => {
+    let answer: (value: boolean) => void;
+    const shouldInstall = jest
+      .fn()
+      .mockReturnValueOnce(new Promise((resolve) => (answer = resolve)))
+      .mockReturnValue(true);
+    const check = openApp({ retryOptions, shouldInstall });
+    await check();
+    expect(await check()).toMatchObject({ status: 'failed' });
+    answer!(true);
+    await flush();
+    expect(mockDownload).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not reinstall what an overlapping check installed', async () => {
+    mockDownload.mockImplementation(async (...args: any[]) => {
+      mockCurrentVersion = 1;
+      args[3].updateSuccess();
+    });
+    let answer: (value: boolean) => void;
+    const shouldInstall = jest
+      .fn()
+      .mockReturnValueOnce(new Promise((resolve) => (answer = resolve)))
+      .mockReturnValue(true);
+    const check = openApp({ shouldInstall, restartAfterInstall: false });
+    await check();
+    expect(await check()).toMatchObject({ status: 'installed' });
+    answer!(true);
+    await flush();
+    expect(mockDownload).toHaveBeenCalledTimes(1);
+  });
+
+  it('saves the failure before it returns', async () => {
+    const check = openApp({ retryOptions });
+    let finishWrite: () => void;
+    mockWrite.mockImplementationOnce(async (data: string) => data);
+    mockWrite.mockImplementationOnce(
+      (data: string) =>
+        new Promise((resolve) => (finishWrite = () => resolve(data)))
+    );
+    expect(await check()).toBeUndefined();
+    expect(mockHide).toHaveBeenCalledTimes(1);
+    serveBundle(2);
+    expect(await check()).toMatchObject({ reason: 'inProgress' });
+    finishWrite!();
+    await flush();
+    expect(await check()).toMatchObject({ status: 'failed' });
+  });
+
   it('tries again once the wait is over', async () => {
-    const check = openApp();
+    const check = openApp({ retryOptions });
     await check();
     now += 15 * MINUTE - 1;
     expect(await check()).toMatchObject({ reason: 'waitingToRetry' });
@@ -308,7 +375,7 @@ describe('retrying in the same session', () => {
   });
 
   it('tries a newer bundle right away', async () => {
-    const check = openApp({ restartAfterInstall: false });
+    const check = openApp({ retryOptions, restartAfterInstall: false });
     await check();
     serveBundle(2);
     mockDownload.mockImplementation(installBundle);
@@ -320,7 +387,7 @@ describe('retrying in the same session', () => {
 
   it('waits even when the attempt cannot be saved', async () => {
     mockWrite.mockRejectedValue(new Error('No space left on device'));
-    const check = openApp();
+    const check = openApp({ retryOptions });
     expect(await check()).toMatchObject({ status: 'failed' });
     expect(await check()).toMatchObject({ reason: 'waitingToRetry' });
     now += 15 * MINUTE;
@@ -328,7 +395,9 @@ describe('retrying in the same session', () => {
   });
 
   it('retries only on the next app open when there are no delays', async () => {
-    const check = openApp({ retryOptions: { retryDelays: [] } });
+    const check = openApp({
+      retryOptions: { ...retryOptions, retryDelays: [] },
+    });
     await check();
     now += 1000 * HOUR;
     await check();

@@ -36,7 +36,8 @@ export type OTAUpdateInfo = {
 /**
  * - `inProgress`: another call is already installing an update.
  * - `replaced`: a later call showed its own update dialog.
- * - `waitingToRetry`: it failed before and is waiting, or reached its limit.
+ * - `waitingToRetry`: an update failed. It waits for the retry delay or the next app
+ *   open, or reached its limit.
  * - `notStayingActive`: it was installed but is not active, e.g. because it crashes.
  * - `shouldInstall`: the app's `shouldInstall` returned false.
  */
@@ -55,6 +56,12 @@ export type OTAUpdateResult =
   | { status: 'failed'; update: OTAUpdateInfo; error: unknown };
 
 export type RetryOptions = {
+  /**
+   * After a failure, `checkOTAUpdate` skips every update until the next app open.
+   * Set this to true to only wait for `retryDelays`, and to install a newer bundle
+   * right away, while the app stays open. Defaults to false.
+   */
+  retryInSameSession?: boolean;
   /**
    * Milliseconds to wait before downloading the same bundle again after its 1st,
    * 2nd, 3rd... failure. The last value repeats. Use `[]` to retry once per app
@@ -410,6 +417,7 @@ export const checkOTAUpdate = async ({
   shouldInstall,
 }: OTAUpdateProps): Promise<OTAUpdateResult> => {
   const {
+    retryInSameSession = false,
     retryDelays = DEFAULT_RETRY_DELAYS,
     maxDownloadAttempts = Infinity,
     maxInstallAttempts = 2,
@@ -473,6 +481,11 @@ export const checkOTAUpdate = async ({
       return skip('inProgress');
     }
 
+    const previousFailure = sessionFailure;
+    if (previousFailure && !retryInSameSession) {
+      return skip('waitingToRetry');
+    }
+
     // Getting here with a record means this bundle was installed but is not active.
     const lastInstall = await readAttempts(getInstallRecordPath(), attemptId);
     if (
@@ -486,9 +499,9 @@ export const checkOTAUpdate = async ({
       return skip('notStayingActive');
     }
 
-    const failedThisSession = sessionFailure?.id === attemptId;
+    const failedThisSession = previousFailure?.id === attemptId;
     const lastDownload = failedThisSession
-      ? sessionFailure
+      ? previousFailure
       : await readAttempts(getDownloadRecordPath(), attemptId);
     if (lastDownload) {
       const retryDelay = getRetryDelay(retryDelays, lastDownload.count);
@@ -519,7 +532,6 @@ export const checkOTAUpdate = async ({
       writeAttempts(getDownloadRecordPath(), getDownloadAttempt());
 
     const handleUpdateFail = (error: any): OTAUpdateResult => {
-      isUpdateInProgress = false;
       sessionFailure = getDownloadAttempt();
       // Unblock the app right away: the report may fail on the same bad network.
       AppLoader.hide();
@@ -529,7 +541,10 @@ export const checkOTAUpdate = async ({
           `${API_URL}bundles/${bundleId}/count`,
           {
             status: 'failure',
-            error: JSON.stringify(formatError(error, url)),
+            error: JSON.stringify(
+              // An Error loses its message when it is stringified.
+              formatError(error instanceof Error ? error.message : error, url)
+            ),
             deviceInfo: {
               model: DeviceInfo.getModel(),
               brand: DeviceInfo.getBrand(),
@@ -547,12 +562,9 @@ export const checkOTAUpdate = async ({
     };
 
     const downloadAndReport = async (): Promise<OTAUpdateResult> => {
-      // Checked again because another call may have started while this one was
-      // waiting for the app or for the user to confirm.
-      if (isUpdateInProgress) {
-        return skip('inProgress');
+      if (version <= (await hotUpdate.getCurrentVersion())) {
+        return { status: 'upToDate' };
       }
-      isUpdateInProgress = true;
 
       AppLoader.show(loaderOptions);
 
@@ -567,16 +579,18 @@ export const checkOTAUpdate = async ({
 
       const stallGuard = createStallGuard(downloadStall);
 
-      const handleDownloadFail = (error: any) => {
-        // The retry delay runs from the failure, not from the start.
-        saveDownloadAttempt().catch((saveError) => {
-          console.warn('Failed to update OTA download record:', saveError);
-        });
-        return handleUpdateFail(
+      const handleDownloadFail = async (error: any) => {
+        const result = handleUpdateFail(
           stallGuard.hasStalled()
             ? `Download stalled: no data received for ${downloadStall}ms`
             : error
         );
+        // The retry delay runs from the failure, not from the start. Awaited so
+        // that the next check does not read a half-written record.
+        await saveDownloadAttempt().catch((saveError) => {
+          console.warn('Failed to update OTA download record:', saveError);
+        });
+        return result;
       };
 
       const finishInstall = async (): Promise<OTAUpdateResult> => {
@@ -624,8 +638,6 @@ export const checkOTAUpdate = async ({
         AppLoader.hide();
         if (restartAfterInstall) {
           setTimeout(reloadAppForOTAUpdate, restartDelay);
-        } else {
-          isUpdateInProgress = false;
         }
 
         try {
@@ -661,8 +673,29 @@ export const checkOTAUpdate = async ({
       });
     };
 
+    const startUpdate = async (): Promise<OTAUpdateResult> => {
+      // Checked again because another call may have started, or failed, while this
+      // one was waiting for the app or for the user to confirm.
+      if (isUpdateInProgress) {
+        return skip('inProgress');
+      }
+      if (sessionFailure && sessionFailure !== previousFailure) {
+        return skip('waitingToRetry');
+      }
+
+      isUpdateInProgress = true;
+      let isReloading = false;
+      try {
+        const result = await downloadAndReport();
+        isReloading = result.status === 'installed' && restartAfterInstall;
+        return result;
+      } finally {
+        isUpdateInProgress = isReloading;
+      }
+    };
+
     if (forceUpdate) {
-      return await downloadAndReport();
+      return await startUpdate();
     }
 
     return await new Promise<OTAUpdateResult>((resolve, reject) => {
@@ -677,7 +710,7 @@ export const checkOTAUpdate = async ({
         cancelText: 'Cancel',
         onConfirm: () => {
           replaceOpenPrompt = null;
-          resolve(downloadAndReport());
+          resolve(startUpdate());
         },
         onCancel: () => {
           replaceOpenPrompt = null;
