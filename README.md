@@ -108,29 +108,54 @@ If you already use a toast library, replace `Alert.alert(...)` with your toast c
 
 Options:
 
-| Key                   | Type                                     | Required | Description                                                                                                                    |
-| --------------------- | ---------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `baseUrl`             | string                                   | ✅       | Base url for app update                                                                                                        |
-| `apiKey`              | string                                   | ✅       | API key sent in the `Api-Key` header for authentication                                                                        |
-| `key`                 | string                                   | ✅       | Project key to identify the app on your update server                                                                          |
-| `iosPackage`          | string                                   | ✅       | iOS bundle/package identifier                                                                                                  |
-| `androidPackage`      | string                                   | ✅       | Android bundle/package identifier                                                                                              |
-| `restartAfterInstall` | boolean                                  | ❌       | Whether the app should restart automatically after OTA install. Defaults to `true`                                             |
-| `restartDelay`        | number                                   | ❌       | Delay in milliseconds before restart after install. Defaults to `1000`                                                         |
-| `onUpdateInstalled`   | `(state: OTAUpdateSuccessState) => void` | ❌       | Called after the OTA bundle is installed, useful when `restartAfterInstall` is `false` and you want to trigger reload manually |
-| `loaderOptions`       | object                                   | ❌       | Customize loader UI (see below)                                                                                                |
-| `dialogOptions`       | object                                   | ❌       | Customize alert dialog UI (see below)                                                                                          |
-| `retryOptions`        | object                                   | ❌       | How often a failing update is tried again (see below)                                                                          |
-| `timeoutOptions`      | object                                   | ❌       | Time limits for API requests and downloads (see below)                                                                         |
+| Key                   | Type                                      | Required | Description                                                                                                                    |
+| --------------------- | ----------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `baseUrl`             | string                                    | ✅       | Base url for app update                                                                                                        |
+| `apiKey`              | string                                    | ✅       | API key sent in the `Api-Key` header for authentication                                                                        |
+| `key`                 | string                                    | ✅       | Project key to identify the app on your update server                                                                          |
+| `iosPackage`          | string                                    | ✅       | iOS bundle/package identifier                                                                                                  |
+| `androidPackage`      | string                                    | ✅       | Android bundle/package identifier                                                                                              |
+| `restartAfterInstall` | boolean                                   | ❌       | Whether the app should restart automatically after OTA install. Defaults to `true`                                             |
+| `restartDelay`        | number                                    | ❌       | Delay in milliseconds before restart after install. Defaults to `1000`                                                         |
+| `onUpdateInstalled`   | `(state: OTAUpdateSuccessState) => void`  | ❌       | Called after the OTA bundle is installed, useful when `restartAfterInstall` is `false` and you want to trigger reload manually |
+| `loaderOptions`       | object                                    | ❌       | Customize loader UI (see below)                                                                                                |
+| `dialogOptions`       | object                                    | ❌       | Customize alert dialog UI (see below)                                                                                          |
+| `shouldInstall`       | `(update) => boolean \| Promise<boolean>` | ❌       | Return `false` to leave an available update alone, for example to skip one version                                             |
+| `retryOptions`        | object                                    | ❌       | How often a failing update is tried again (see below)                                                                          |
+| `timeoutOptions`      | object                                    | ❌       | Time limits for API requests and downloads (see below)                                                                         |
+
+`checkOTAUpdate` resolves when the update is finished, not when the download starts. It never rejects. Avoid awaiting it before showing your first screen. The result has a `status`:
+
+| Status        | Extra fields       | Meaning                                                                                                                       |
+| ------------- | ------------------ | ----------------------------------------------------------------------------------------------------------------------------- |
+| `upToDate`    |                    | No newer bundle for this app version                                                                                          |
+| `skipped`     | `update`, `reason` | Left alone. `reason` is `shouldInstall`, `waitingToRetry`, `notStayingActive`, `inProgress` or `replaced` (by a newer dialog) |
+| `cancelled`   | `update`           | The user declined the update                                                                                                  |
+| `installed`   | `update`           | Installed. The app reloads next, or on the next app open                                                                      |
+| `failed`      | `update`, `error`  | The download or install failed                                                                                                |
+| `checkFailed` | `error`            | The check itself failed, for example because the device is offline                                                            |
+
+`update` contains `bundleId`, `version`, `appVersion` and `forceUpdate`. With `restartAfterInstall`, save anything you need in `onUpdateInstalled`, because the reload follows after `restartDelay`.
+
+```tsx
+const result = await checkOTAUpdate({
+  // ...required options
+  shouldInstall: (update) => update.version !== 12,
+});
+
+if (result.status === 'failed') {
+  console.warn(`Update ${result.update.version} failed`, result.error);
+}
+```
 
 Retry options (`retryOptions`), all optional:
 
-| Key                   | Type     | Default                       | Description                                                                                                                            |
-| --------------------- | -------- | ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| `retryDelays`         | number[] | `[900000, 3600000, 21600000]` | Milliseconds to wait after the 1st, 2nd, 3rd... failed download (15 min, 1 h, 6 h). The last value repeats. `[]` retries on every open |
-| `maxDownloadAttempts` | number   | no limit                      | Failed downloads (at least 1) after which the bundle is skipped until a new bundle or native build is released                         |
-| `maxInstallAttempts`  | number   | `2`                           | Times (at least 1) the same bundle may be installed if it does not stay active, for example because it crashes on launch               |
-| `reinstallDelay`      | number   | `3600000`                     | Milliseconds to wait before installing such a bundle again (1 h)                                                                       |
+| Key                   | Type     | Default                       | Description                                                                                                                                |
+| --------------------- | -------- | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `retryDelays`         | number[] | `[900000, 3600000, 21600000]` | Milliseconds to wait after the 1st, 2nd, 3rd... failed download (15 min, 1 h, 6 h). The last value repeats. `[]` retries once per app open |
+| `maxDownloadAttempts` | number   | no limit                      | Failed downloads (at least 1) after which the bundle is skipped until a new bundle or native build is released                             |
+| `maxInstallAttempts`  | number   | `2`                           | Times (at least 1) the same bundle may be installed if it does not stay active, for example because it crashes on launch                   |
+| `reinstallDelay`      | number   | `3600000`                     | Milliseconds to wait before installing such a bundle again (1 h)                                                                           |
 
 Timeout options (`timeoutOptions`), all optional:
 
@@ -152,12 +177,12 @@ await checkOTAUpdate({
 
 Failure handling:
 
-- If a download or install fails, the loader closes and the user continues on the current bundle. Further `checkOTAUpdate` calls are ignored until the app is closed and opened again (or its JS is reloaded).
-- Failed downloads are remembered after the app is killed. The same bundle is tried again on the first app open after the delay in `retryDelays`. Killing the app during a download counts as a failure. A new bundle or native build is tried right away.
+- If a download or install fails, the loader closes and the user continues on the current bundle.
+- Failed downloads are remembered after the app is killed. The same bundle is tried again by the first `checkOTAUpdate` call after the delay in `retryDelays`, in the same session or after an app restart. To retry when the user returns to the app, call `checkOTAUpdate` when `AppState` becomes `active`. Killing the app during a download counts as a failure. A new bundle or native build is tried right away.
 - Only one update runs at a time, so calling `checkOTAUpdate` repeatedly (for example on every `AppState` change) does not start parallel downloads.
 - If a bundle installs but is not active after the reload (for example because it crashes on launch and is rolled back), the app continues on the current bundle. The same bundle is installed again after `reinstallDelay`, up to `maxInstallAttempts` times in total.
 - A download starts only after the attempt has been recorded on disk, and the app reloads only after the install has been recorded. If recording fails (for example because storage is full), the app continues on the current bundle.
-- The loader closes, and `onUpdateInstalled` is called, without waiting for the success or failure report to reach the server.
+- After an install, the success report is sent before `onUpdateInstalled` and the reload, waiting at most the `request` timeout (15 seconds if that is disabled). After a failure, the loader closes without waiting for the report.
 
 🔹 OTAProvider
 

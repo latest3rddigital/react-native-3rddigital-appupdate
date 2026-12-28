@@ -70,15 +70,21 @@ const MINUTE = 60 * 1000;
 const HOUR = 60 * MINUTE;
 let now = 1_700_000_000_000;
 
-const flush = () => new Promise((resolve) => setImmediate(resolve));
+const flush = async () => {
+  for (let i = 0; i < 5; i++) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+};
 
 // A fresh module registry stands in for a new app launch; mockFiles persists.
 const openApp = (options: object = {}) => {
-  let check: () => Promise<void>;
+  let check: () => Promise<any>;
   jest.isolateModules(() => {
     const { checkOTAUpdate } = require('../checkOTAUpdate');
     check = async () => {
-      await checkOTAUpdate({
+      let result: any;
+      // Not awaited: a download or dialog may still be open.
+      checkOTAUpdate({
         key: 'key',
         iosPackage: 'ios',
         androidPackage: 'android',
@@ -86,8 +92,11 @@ const openApp = (options: object = {}) => {
         apiKey: 'api-key',
         restartDelay: 5,
         ...options,
+      }).then((value: any) => {
+        result = value;
       });
       await flush();
+      return result;
     };
   });
   return check!;
@@ -115,11 +124,12 @@ beforeEach(() => {
   jest.spyOn(Date, 'now').mockImplementation(() => now);
   jest.spyOn(console, 'warn').mockImplementation(() => {});
   mockPost.mockResolvedValue({});
+  mockShowMessage.mockReturnValue(true);
   mockWrite.mockImplementation(async (data: string) => data);
   serveBundle(1);
 });
 
-it('does not retry a failed update until the next app open', async () => {
+it('does not retry a failed update on every check', async () => {
   mockDownload.mockImplementation(failDownload);
 
   const check = openApp();
@@ -258,8 +268,13 @@ it('finishes a manual-reload install even when the success report hangs', async 
   mockPost.mockReturnValue(new Promise(() => {}));
   const onUpdateInstalled = jest.fn();
 
-  await openApp({ restartAfterInstall: false, onUpdateInstalled })();
-  await flush();
+  await openApp({
+    restartAfterInstall: false,
+    onUpdateInstalled,
+    timeoutOptions: { request: 50 },
+  })();
+  expect(onUpdateInstalled).not.toHaveBeenCalled();
+  await new Promise((resolve) => setTimeout(resolve, 80));
   expect(mockHide).toHaveBeenCalledTimes(1);
   expect(onUpdateInstalled).toHaveBeenCalledTimes(1);
   expect(mockReset).not.toHaveBeenCalled();
@@ -273,6 +288,185 @@ it.each([
   await openApp({ timeoutOptions })();
   expect(mockGet.mock.calls[0][1].timeout).toBe(ms);
   expect(mockPost.mock.calls[0][2].timeout).toBe(ms);
+});
+
+describe('retrying in the same session', () => {
+  beforeEach(() => {
+    mockDownload.mockImplementation(failDownload);
+  });
+
+  it('tries again once the wait is over', async () => {
+    const check = openApp();
+    await check();
+    now += 15 * MINUTE - 1;
+    expect(await check()).toMatchObject({ reason: 'waitingToRetry' });
+    now += 1;
+    expect(await check()).toMatchObject({ status: 'failed' });
+    now += 15 * MINUTE;
+    expect(await check()).toMatchObject({ reason: 'waitingToRetry' });
+    expect(mockDownload).toHaveBeenCalledTimes(2);
+  });
+
+  it('tries a newer bundle right away', async () => {
+    const check = openApp({ restartAfterInstall: false });
+    await check();
+    serveBundle(2);
+    mockDownload.mockImplementation(installBundle);
+    expect(await check()).toMatchObject({
+      status: 'installed',
+      update: { version: 2 },
+    });
+  });
+
+  it('waits even when the attempt cannot be saved', async () => {
+    mockWrite.mockRejectedValue(new Error('No space left on device'));
+    const check = openApp();
+    expect(await check()).toMatchObject({ status: 'failed' });
+    expect(await check()).toMatchObject({ reason: 'waitingToRetry' });
+    now += 15 * MINUTE;
+    expect(await check()).toMatchObject({ status: 'failed' });
+  });
+
+  it('retries only on the next app open when there are no delays', async () => {
+    const check = openApp({ retryOptions: { retryDelays: [] } });
+    await check();
+    now += 1000 * HOUR;
+    await check();
+    expect(mockDownload).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('the result', () => {
+  const update = {
+    bundleId: 'b',
+    version: 1,
+    appVersion: '1.0.0',
+    forceUpdate: true,
+  };
+
+  it('is upToDate when there is nothing newer', async () => {
+    mockCurrentVersion = 1;
+    expect(await openApp()()).toEqual({ status: 'upToDate' });
+  });
+
+  it('is checkFailed when the API request fails', async () => {
+    const error = new Error('Network Error');
+    mockGet.mockRejectedValue(error);
+    expect(await openApp()()).toEqual({ status: 'checkFailed', error });
+  });
+
+  it('is failed with the error when the download fails', async () => {
+    mockDownload.mockImplementation(failDownload);
+    expect(await openApp()()).toEqual({
+      status: 'failed',
+      update,
+      error: 'A TLS error caused the secure connection to fail.',
+    });
+  });
+
+  it('is installed after onUpdateInstalled was called', async () => {
+    mockDownload.mockImplementation(installBundle);
+    const onUpdateInstalled = jest.fn(() => {
+      throw new Error('app bug');
+    });
+    const check = openApp({ restartAfterInstall: false, onUpdateInstalled });
+    expect(await check()).toEqual({ status: 'installed', update });
+    expect(onUpdateInstalled).toHaveBeenCalledTimes(1);
+  });
+
+  it('is skipped while another update is running', async () => {
+    mockDownload.mockReturnValue(new Promise(() => {}));
+    const check = openApp();
+    expect(await check()).toBeUndefined();
+    expect(await check()).toMatchObject({
+      status: 'skipped',
+      reason: 'inProgress',
+    });
+  });
+
+  it('follows the choice in the update dialog', async () => {
+    serveBundle(1, false);
+    mockDownload.mockImplementation(installBundle);
+    const results: any[] = [];
+    jest.isolateModules(() => {
+      const { checkOTAUpdate } = require('../checkOTAUpdate');
+      for (let i = 0; i < 2; i++) {
+        checkOTAUpdate({ restartAfterInstall: false }).then((value: any) =>
+          results.push(value)
+        );
+      }
+    });
+    await flush();
+    expect(results).toMatchObject([{ status: 'skipped', reason: 'replaced' }]);
+
+    mockShowMessage.mock.calls[1][0].onConfirm();
+    await flush();
+    expect(results[1]).toMatchObject({ status: 'installed' });
+  });
+
+  it('is cancelled when the user declines, who can be asked again', async () => {
+    serveBundle(1, false);
+    mockShowMessage.mockImplementation((options) => {
+      setImmediate(options.onCancel);
+      return true;
+    });
+    const check = openApp();
+    expect(await check()).toMatchObject({ status: 'cancelled' });
+    expect(await check()).toMatchObject({ status: 'cancelled' });
+  });
+
+  it('is checkFailed when there is no OTAProvider for the dialog', async () => {
+    serveBundle(1, false);
+    mockShowMessage.mockReturnValue(false);
+    expect(await openApp()()).toMatchObject({ status: 'checkFailed' });
+  });
+});
+
+describe('shouldInstall', () => {
+  it('can skip a version', async () => {
+    mockDownload.mockImplementation(installBundle);
+    const shouldInstall = jest.fn(async ({ version }) => version !== 1);
+    const check = openApp({ shouldInstall, restartAfterInstall: false });
+
+    expect(await check()).toMatchObject({
+      status: 'skipped',
+      reason: 'shouldInstall',
+    });
+    expect(mockDownload).not.toHaveBeenCalled();
+
+    serveBundle(2);
+    expect(await check()).toMatchObject({ status: 'installed' });
+  });
+
+  it('is not asked while the bundle is waiting to be retried', async () => {
+    mockDownload.mockImplementation(failDownload);
+    const shouldInstall = jest.fn(() => true);
+    const check = openApp({ shouldInstall });
+    await check();
+    await check();
+    expect(shouldInstall).toHaveBeenCalledTimes(1);
+  });
+});
+
+it('reports the success before onUpdateInstalled and the reload', async () => {
+  mockDownload.mockImplementation(installBundle);
+  let finishReport: (value: object) => void;
+  mockPost.mockReturnValue(
+    new Promise((resolve) => {
+      finishReport = resolve;
+    })
+  );
+  const onUpdateInstalled = jest.fn();
+
+  await openApp({ onUpdateInstalled })();
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  expect(onUpdateInstalled).not.toHaveBeenCalled();
+  expect(mockReset).not.toHaveBeenCalled();
+
+  finishReport!({});
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  expect(onUpdateInstalled).toHaveBeenCalledTimes(1);
+  expect(mockReset).toHaveBeenCalledTimes(1);
 });
 
 describe('download stall timeout', () => {
@@ -352,6 +546,7 @@ describe('when an installed bundle is lost after the reload', () => {
     }
     expect(mockDownload).toHaveBeenCalledTimes(1);
     expect(mockReset).toHaveBeenCalledTimes(1);
+    expect(await openApp()()).toMatchObject({ reason: 'notStayingActive' });
   });
 
   it('retries once after the cooldown, then waits for a new bundle', async () => {

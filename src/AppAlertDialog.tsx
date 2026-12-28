@@ -26,7 +26,7 @@ export type DialogOptions = {
   overlayColor?: string;
 };
 
-let showDialog: (options: DialogOptions) => void;
+let showDialog: ((options: DialogOptions) => void) | undefined;
 let hideDialog: () => void;
 
 export const AppAlertDialog = () => {
@@ -167,5 +167,10 @@ const styles = StyleSheet.create({
   },
 });
 
-AppAlertDialog.showMessage = (options: DialogOptions) => showDialog?.(options);
+/** Returns false when there is no AppAlertDialog to show the message. */
+AppAlertDialog.showMessage = (options: DialogOptions) => {
+  if (!showDialog) return false;
+  showDialog(options);
+  return true;
+};
 AppAlertDialog.hide = () => hideDialog?.();
